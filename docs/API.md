@@ -85,6 +85,24 @@ curl -X POST http://localhost:8095/api/notify \
   }'
 ```
 
+Send a temporary notification that expires after 48 hours:
+
+```sh
+curl -X POST http://localhost:8095/api/notify \
+  -H "X-API-Key: $API_SECRET" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "source": "speedtest-monitor",
+    "message": "https://example.org is reachable again (HTTP 200).",
+    "transient": true,
+    "expires_in_hours": 48
+  }'
+```
+
+`expires_in_hours` is an integer from 1 to 720 and requires `transient: true`.
+Temporary notifications default to 24 hours when the duration is omitted. They
+can also be removed earlier with the resolve endpoint when the condition clears.
+
 Resolve it after the condition clears:
 
 ```sh

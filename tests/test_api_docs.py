@@ -12,6 +12,8 @@ class ApiDocsTests(unittest.TestCase):
         self.assertIn("/api/notify", document["paths"])
         self.assertIn("/api/reviews/{review_id}/withdraw", document["paths"])
         self.assertIn("/api/mediacheck/reviews", document["paths"])
+        notification = document["components"]["schemas"]["NotificationRequest"]
+        self.assertEqual(notification["properties"]["expires_in_hours"]["maximum"], 720)
         self.assertIn("X-API-Key", {
             scheme["name"]
             for scheme in document["components"]["securitySchemes"].values()

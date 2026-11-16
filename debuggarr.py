@@ -292,6 +292,19 @@ def notification_code(source: str, notification_id: str) -> str:
     return "N" + hashlib.sha1(f"{source}/{notification_id}".encode()).hexdigest()[:6].upper()
 
 
+def notification_reminder_ttl(payload: Dict[str, Any]) -> Optional[datetime.timedelta]:
+    """Return a temporary notification lifetime, preserving the one-day default."""
+    if not payload.get("transient"):
+        if "expires_in_hours" in payload:
+            raise ValueError("expires_in_hours requires transient=true")
+        return None
+
+    hours = payload.get("expires_in_hours", 24)
+    if isinstance(hours, bool) or not isinstance(hours, int) or not 1 <= hours <= 720:
+        raise ValueError("expires_in_hours must be an integer from 1 to 720")
+    return datetime.timedelta(hours=hours)
+
+
 def add_dm_reminder(message_id: str, expires_at: str) -> None:
     conn = get_connection()
     try:
@@ -2175,15 +2188,19 @@ class DeBuggarrClient(commands.Bot):
                 payload = await request.json()
             except Exception:
                 return web.json_response({"error": "invalid_json"}, status=400)
+            if not isinstance(payload, dict):
+                return web.json_response({"error": "expected_json_object"}, status=400)
             text = str((payload or {}).get("message") or "").strip()
             if not text:
                 return web.json_response({"error": "message is required"}, status=400)
             # Optional "source" labels scripts other than the local AI (e.g. mediacheck).
             source = str((payload or {}).get("source") or "").strip()
             notification_id = str((payload or {}).get("notification_id") or "").strip()
-            # A transient notification (e.g. "speed is back to normal") deletes
-            # itself after DM_REMINDER_TTL; it can still be dismissed sooner.
-            transient = bool((payload or {}).get("transient"))
+            try:
+                reminder_ttl = notification_reminder_ttl(payload)
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            transient = reminder_ttl is not None
             if notification_id and (
                 not source or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", notification_id)
             ):
@@ -2235,7 +2252,7 @@ class DeBuggarrClient(commands.Bot):
                 return web.json_response({"error": "failed_to_send"}, status=502)
             message_ids = [str(message.id) for message in dm_messages]
             if transient:
-                expires_at = (datetime.datetime.now(datetime.timezone.utc) + self.DM_REMINDER_TTL).isoformat()
+                expires_at = (datetime.datetime.now(datetime.timezone.utc) + reminder_ttl).isoformat()
                 for message_id in message_ids:
                     add_dm_reminder(message_id, expires_at)
             conn = get_connection()

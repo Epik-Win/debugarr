@@ -968,7 +968,13 @@
           "transient": {
             "type": "boolean",
             "default": false,
-            "description": "Automatically expire the DM reminder after one day."
+            "description": "Automatically delete the DM after its configured expiry. Defaults to 24 hours."
+          },
+          "expires_in_hours": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 720,
+            "description": "Temporary DM lifetime in hours. Requires transient=true; defaults to 24 hours."
           }
         }
       },
