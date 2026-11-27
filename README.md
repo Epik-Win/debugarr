@@ -11,6 +11,10 @@ Docker.
 - Sends private administrator notifications and supports resolving or reopening
   reports.
 - Provides an authenticated HTTP API for integrations such as Mediacheckarr.
+- Takes issues an integration could not fix by itself, has the local AI try
+  to fix them from the evidence, and sends the administrator one message per
+  batch once all of it is settled: what the AI fixed, and what needs a
+  person and why.
 - Can collect recent logs from an explicit `KNOWN_CONTAINERS` allow-list.
 
 Plex, Seerr, local AI summaries, Docker log collection, and HTTP integrations
@@ -63,6 +67,39 @@ before starting Debugarr.
 In Discord, use `/report-bug` to submit a report. Server administrators (and
 the configured administrator ID) can use `/resolve-bug` and `/reopen-bug`.
 
+## Issues: the local AI first, then you
+
+An integration reports the issues it could not fix, all at once through
+`POST /api/issues/batch` or one by one through `POST /api/issues`. Each
+issue holds
+what is wrong, what was already tried, the evidence, and the fields of a fix
+the integration knows how to apply. Debugarr asks the local AI to fill in
+those fields.
+A value marked `from_evidence` must appear in the evidence (or in your hint),
+so the AI picks from what the integration found rather than inventing
+names. An answer that holds up becomes `fix_ready`; the integration applies
+it, checks it, and reports `fixed` or `failed`. A failed answer goes back to
+the AI once more, with why it failed.
+
+A batch is one task, and so are reports sent one by one a few minutes apart
+(`ISSUE_GATHER_SECONDS`). You get no message while a task is being worked
+through. Once every issue in it has an outcome, you get one private message
+for the whole task: what the AI fixed, and each issue that needs you, with
+why. The message is edited as issues change afterwards, so it never sends
+again, and it is removed once nothing in it needs you. If a fix never comes
+back from the integration, the message goes out after
+`ISSUE_APPLY_WAIT_SECONDS` without it. Reply in the DM with:
+
+- `!bug show <code>` for everything known and tried about an issue
+- `!bug set <code> field="value" …` to give the right values (the
+  integration applies them)
+- `!bug retry <code> <hint>` to have the AI try again with your hint
+- `!bug done <code>` when it's fixed, or fine as it is
+- `!bug issues` to list every issue that needs you
+
+After a `set` or `retry` you get one reply with its outcome. See
+[docs/API.md](docs/API.md#issues) for the request format.
+
 When Telegram is configured, Debugarr also sends admin notifications there.
 Use `/start` with the bot to see commands: `/report-bug Title | Description`,
 `/bugs`, `/resolve-bug ID`, `/fixed-bug ID [description]`,
@@ -88,8 +125,15 @@ Keep the token and chat IDs private.
 | Debuggarr HTTP API | `API_SECRET` |
 | Plex diagnostics | `PLEX_URL`, `PLEX_TOKEN`; optionally `PLEX_CA_BUNDLE` |
 | Seerr diagnostics | `SEERR_URL`, `SEERR_API_KEY` |
-| Local AI summaries | `LOCAL_AI_BASE`, `LOCAL_AI_MODEL`, optionally `LOCAL_AI_API_KEY` |
+| Local AI summaries and issue fixing | `LOCAL_AI_BASE`, `LOCAL_AI_MODEL`, optionally `LOCAL_AI_API_KEY` |
+| Issue handling | optionally `ISSUE_AI_ATTEMPTS` (2), `ISSUE_AI_TIMEOUT_SECONDS` (180), `ISSUE_CHECK_INTERVAL_SECONDS` (30), `ISSUE_GATHER_SECONDS` (300), `ISSUE_APPLY_WAIT_SECONDS` (7200), `ISSUE_KEEP_DAYS` (90) |
 | Docker log collection | `KNOWN_CONTAINERS`, optionally `LOG_CAPTURE_WINDOW_MINUTES` |
+
+Any OpenAI-compatible chat endpoint works as the local AI (LiteLLM, llama.cpp,
+Ollama, vLLM). Issues reach it only when `LOCAL_AI_BASE` is set; without it,
+each issue goes straight to the administrator. While the AI can't be reached,
+issues wait for it, their task is not reported, and nobody is messaged about
+the outage.
 
 `KNOWN_CONTAINERS` is a comma-separated allow-list. Access to the Docker socket
 can grant effective control over the host, so mount it only if that trust

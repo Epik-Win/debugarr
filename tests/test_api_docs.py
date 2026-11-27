@@ -12,6 +12,11 @@ class ApiDocsTests(unittest.TestCase):
         self.assertIn("/api/notify", document["paths"])
         self.assertIn("/api/reviews/{review_id}/withdraw", document["paths"])
         self.assertIn("/api/mediacheck/reviews", document["paths"])
+        self.assertIn("/api/issues", document["paths"])
+        self.assertIn("/api/issues/batch", document["paths"])
+        self.assertIn("/api/issues/{source}/{issue_id}/result", document["paths"])
+        issue = document["components"]["schemas"]["IssueRequest"]
+        self.assertEqual(issue["required"], ["source", "issue_id", "title", "problem"])
         notification = document["components"]["schemas"]["NotificationRequest"]
         self.assertEqual(notification["properties"]["expires_in_hours"]["maximum"], 720)
         self.assertIn("X-API-Key", {

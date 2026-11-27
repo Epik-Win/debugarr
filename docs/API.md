@@ -54,6 +54,12 @@ All `/api/*` operations below require the API secret.
 | `GET` | `/api/reviews?source={source}&status=decided` | Read integration decisions |
 | `POST` | `/api/reviews/{review_id}/complete` | Complete a decided integration review |
 | `POST` | `/api/reviews/{review_id}/withdraw` | Withdraw an unanswered integration review |
+| `POST` | `/api/issues/batch` | Report a batch of issues as one task |
+| `POST` | `/api/issues` | Report one issue the integration could not fix |
+| `GET` | `/api/issues?source={source}&status={statuses}` | List issues; `status` is comma-separated |
+| `GET` | `/api/issues/{source}/{issue_id}` | Get one issue |
+| `POST` | `/api/issues/{source}/{issue_id}/result` | Report the outcome of applying a fix |
+| `POST` | `/api/issues/{source}/{issue_id}/resolve` | Close an issue the integration no longer has |
 | `POST` | `/api/mediacheck/reviews` | Create a Mediacheck replacement review |
 | `GET` | `/api/mediacheck/reviews` | Read confirmed or denied Mediacheck decisions |
 | `POST` | `/api/mediacheck/reviews/{review_id}/complete` | Complete a decided Mediacheck review |
@@ -135,6 +141,89 @@ so clients can safely recover from a timeout. Integration decisions can be
 queried with `GET /api/reviews?source=mediacheck&status=decided`; after handling
 one, call the corresponding `/complete` endpoint with a non-empty `result`.
 Use `/withdraw` only while the administrator has not decided yet.
+
+## Issues
+
+An issue is a problem an integration found and could not fix by itself.
+Debugarr has the local AI try first. Issues are worked through as tasks: a
+batch is one task, and so are single reports from one source until it has
+been quiet for `ISSUE_GATHER_SECONDS` (300). The administrator gets one
+message per task, once every issue in it has an outcome: what was fixed,
+and what needs a person and why. Afterwards that message is edited, never
+sent again, and it is removed once nothing in it needs the administrator.
+
+| Status | Meaning |
+| --- | --- |
+| `waiting_ai` | The local AI has not answered yet. While it can't be reached, the issue waits and nobody is messaged. |
+| `fix_ready` | `solution` holds values for the integration to apply; `proposed_by` is `local-ai` or `person`. |
+| `needs_person` | The local AI could not settle it; the task's message asks the administrator. |
+| `fixed` | The integration applied a fix. |
+| `closed` | The integration or the administrator closed it. |
+
+Report everything at once with `POST /api/issues/batch`, a body of
+`{"source": "music-app", "issues": [ ... ]}` (up to 100 issues, each as
+below; `source` may be left out of each). The reply lists each issue's
+`code`, `status` and `task`. One issue at a time goes to `POST /api/issues`.
+`issue_id` is stable per problem: reporting an open issue again changes
+nothing, so retries are safe, and reporting a fixed or closed one opens it
+again in the new task.
+
+```sh
+curl -X POST http://localhost:8095/api/issues \
+  -H "X-API-Key: $API_SECRET" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "source": "music-app",
+    "issue_id": "song-42",
+    "kind": "metadata",
+    "title": "Song metadata needs a look",
+    "subject": "Unknown Artist – Rain",
+    "problem": "unknown artist; no catalogue or fingerprint match",
+    "facts": ["File: Unknown/Rain/01 Rain.mp3 (3:05)"],
+    "attempts": [{"method": "audio fingerprinting", "result": "no match"}],
+    "evidence": {"fingerprints": [{"artist": "Example Band", "title": "Rain", "album": "Rain"}]},
+    "fix": {
+      "description": "The song'"'"'s correct names",
+      "fields": [
+        {"name": "artist", "current": "", "required": true},
+        {"name": "album", "current": "", "required": true},
+        {"name": "title", "current": "Rain", "required": true}
+      ]
+    },
+    "link": "https://example.org/item/42"
+  }'
+```
+
+`facts` (up to 12 short lines) are shown to the administrator and the AI;
+`evidence` (JSON up to 100 KB) is for the AI. A field's `current` value is
+what the integration shows today. The AI is not shown it, so that it doesn't
+just agree with it: put what is shown in the evidence too, next to the
+sources that may disagree. `current` tells whether an answer changes
+anything, and the administrator sees it. A field's value must appear in the
+evidence, facts, current values or the administrator's hints unless the
+field sets `"from_evidence": false`. Without `fix.fields` the issue goes
+straight to the administrator; say why in `needs_person`.
+
+Poll for fixes to apply, apply them, and report the outcome:
+
+```sh
+curl -H "X-API-Key: $API_SECRET" \
+  "http://localhost:8095/api/issues?source=music-app&status=fix_ready,closed"
+
+curl -X POST http://localhost:8095/api/issues/music-app/song-42/result \
+  -H "X-API-Key: $API_SECRET" \
+  -H "Content-Type: application/json" \
+  -d '{"outcome": "failed", "detail": "No release lists that song at this length."}'
+```
+
+`failed` requires a `detail`. A failed answer of the local AI goes back to it
+while it has tries left (`ISSUE_AI_ATTEMPTS`, 2 by default); otherwise the
+issue needs a person, and the task's message says what failed. A fix with no
+outcome after `ISSUE_APPLY_WAIT_SECONDS` (7200) is listed as still with the
+integration, so the task's message isn't held back for it. A `closed` issue was closed by
+the administrator (`!bug done`): treat it as handled. When the problem goes
+away by itself, close the issue with
+`POST /api/issues/{source}/{issue_id}/resolve` and an optional `detail`.
 
 ## Seerr webhook
 

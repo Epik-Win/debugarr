@@ -3,7 +3,7 @@
   "info": {
     "title": "Debugarr API",
     "version": "1.0.0",
-    "description": "Authenticated HTTP API for bug reports, integration notifications, and review workflows. The Seerr webhook is separately configurable and is documented alongside the REST API."
+    "description": "Authenticated HTTP API for bug reports, integration notifications, review workflows, and issues the local AI tries to fix before the administrator is asked. The Seerr webhook is separately configurable and is documented alongside the REST API."
   },
   "servers": [
     {
@@ -23,6 +23,10 @@
     {
       "name": "Integration reviews",
       "description": "Create reviews that require an administrator decision and collect decisions."
+    },
+    {
+      "name": "Issues",
+      "description": "Report problems an integration could not fix. The local AI tries first; the administrator gets one message per task once all of it is settled."
     },
     {
       "name": "Mediacheck reviews",
@@ -659,6 +663,361 @@
         }
       }
     },
+    "/api/issues/batch": {
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "Report a batch of issues as one task",
+        "description": "Everything an integration has to report at once. The batch is one task, taking no more reports: the administrator gets one message about it once every issue has an outcome, and that message is edited afterwards instead of sent again.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "source",
+                  "issues"
+                ],
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{1,39}$"
+                  },
+                  "issues": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {
+                      "$ref": "#/components/schemas/IssueRequest"
+                    },
+                    "description": "Each issue's source may be left out; it must match the batch's."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Each issue's code, status and task",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "source": {
+                      "type": "string"
+                    },
+                    "issues": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "issue_id": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "waiting_ai",
+                              "fix_ready",
+                              "needs_person",
+                              "fixed",
+                              "closed"
+                            ]
+                          },
+                          "task": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      }
+    },
+    "/api/issues": {
+      "get": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "List issues",
+        "parameters": [
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]{1,39}$"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated statuses.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "fix_ready,closed"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching issues, oldest change first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "issues": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Issue"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "Report one issue the integration could not fix",
+        "description": "The issue joins its source's task, which takes reports until the source has been quiet for ISSUE_GATHER_SECONDS. The local AI tries to fill in the fix's fields from the evidence (waiting while it is unreachable). An answer that holds up becomes fix_ready for the integration to apply. Once every issue of the task has an outcome, the administrator gets one message about the whole task: what was fixed, and what needs a person and why.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The issue's state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "waiting_ai",
+                        "fix_ready",
+                        "needs_person",
+                        "fixed",
+                        "closed"
+                      ]
+                    },
+                    "code": {
+                      "type": "string"
+                    },
+                    "source": {
+                      "type": "string"
+                    },
+                    "issue_id": {
+                      "type": "string"
+                    },
+                    "task": {
+                      "type": "integer",
+                      "description": "The task the issue belongs to."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      }
+    },
+    "/api/issues/{source}/{issue_id}": {
+      "get": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "Get one issue",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IssueSource"
+          },
+          {
+            "$ref": "#/components/parameters/IssueId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The issue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issue"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/issues/{source}/{issue_id}/result": {
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "Report the outcome of applying a fix",
+        "description": "Only while the issue is fix_ready. A failed answer of the local AI goes back to it while it has tries left (ISSUE_AI_ATTEMPTS); otherwise the task's message asks the administrator with what failed.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IssueSource"
+          },
+          {
+            "$ref": "#/components/parameters/IssueId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "outcome"
+                ],
+                "properties": {
+                  "outcome": {
+                    "type": "string",
+                    "enum": [
+                      "fixed",
+                      "failed"
+                    ]
+                  },
+                  "detail": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "What was done, or why it failed (required when failed)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The issue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issue"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/UpstreamFailure"
+          }
+        }
+      }
+    },
+    "/api/issues/{source}/{issue_id}/resolve": {
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "Close an issue the integration no longer has",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IssueSource"
+          },
+          {
+            "$ref": "#/components/parameters/IssueId"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "detail": {
+                    "type": "string",
+                    "maxLength": 1000
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The closed issue, or issue_found false for an unknown one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Issue"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "status": {
+                          "type": "string"
+                        },
+                        "issue_found": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "502": {
+            "$ref": "#/components/responses/UpstreamFailure"
+          }
+        }
+      }
+    },
     "/api/mediacheck/reviews": {
       "get": {
         "tags": [
@@ -863,6 +1222,24 @@
         "schema": {
           "type": "string",
           "pattern": "^[a-z][a-z0-9_-]{1,39}$"
+        }
+      },
+      "IssueSource": {
+        "name": "source",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{1,39}$"
+        }
+      },
+      "IssueId": {
+        "name": "issue_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
         }
       }
     },
@@ -1144,6 +1521,235 @@
           "result": {
             "type": "string",
             "nullable": true
+          }
+        }
+      },
+      "IssueRequest": {
+        "type": "object",
+        "required": [
+          "source",
+          "issue_id",
+          "title",
+          "problem"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{1,39}$",
+            "description": "The reporting integration."
+          },
+          "issue_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "description": "Stable per problem. Reporting an open issue again changes nothing; reporting a fixed or closed one opens it again."
+          },
+          "kind": {
+            "type": "string",
+            "maxLength": 40,
+            "description": "A short label, such as metadata."
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "What kind of issue this is, in a few words."
+          },
+          "subject": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "What the issue is about, such as an item's name."
+          },
+          "problem": {
+            "type": "string",
+            "maxLength": 1000,
+            "description": "What is missing or wrong."
+          },
+          "facts": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "description": "Short facts shown to the administrator and the local AI."
+          },
+          "attempts": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+              "type": "object",
+              "required": [
+                "method",
+                "result"
+              ],
+              "properties": {
+                "method": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "result": {
+                  "type": "string",
+                  "maxLength": 500
+                }
+              }
+            },
+            "description": "What the integration already tried, and what came of it."
+          },
+          "evidence": {
+            "type": "object",
+            "description": "Everything the local AI may use, as JSON no larger than 100 KB."
+          },
+          "fix": {
+            "type": "object",
+            "description": "The fix the integration can apply. Without fields the issue goes straight to the administrator.",
+            "properties": {
+              "description": {
+                "type": "string",
+                "maxLength": 1000
+              },
+              "fields": {
+                "type": "array",
+                "maxItems": 12,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                    },
+                    "description": {
+                      "type": "string",
+                      "maxLength": 300
+                    },
+                    "current": {
+                      "type": "string",
+                      "maxLength": 300,
+                      "description": "What the integration shows today. Not shown to the AI; tells whether an answer changes anything."
+                    },
+                    "required": {
+                      "type": "boolean",
+                      "default": false
+                    },
+                    "from_evidence": {
+                      "type": "boolean",
+                      "default": true,
+                      "description": "The local AI's value must appear in the evidence, facts or administrator hints."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "needs_person": {
+            "type": "string",
+            "maxLength": 1000,
+            "description": "Why a person is needed, for issues without a fix the local AI could fill in."
+          },
+          "link": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "An http(s) link to the item, shown to the administrator."
+          }
+        }
+      },
+      "Issue": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "issue_id": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "description": "Short code the administrator types in commands."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting_ai",
+              "fix_ready",
+              "needs_person",
+              "fixed",
+              "closed"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "problem": {
+            "type": "string"
+          },
+          "solution": {
+            "type": "object",
+            "nullable": true,
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The values to apply while the status is fix_ready."
+          },
+          "proposed_by": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "local-ai",
+              "person",
+              null
+            ]
+          },
+          "history": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "at": {
+                  "type": "string"
+                },
+                "by": {
+                  "type": "string"
+                },
+                "step": {
+                  "type": "string"
+                },
+                "result": {
+                  "type": "string"
+                },
+                "values": {
+                  "type": "object"
+                },
+                "ask": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "result": {
+            "type": "string",
+            "nullable": true
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "closed_at": {
+            "type": "string",
+            "nullable": true
+          },
+          "task": {
+            "type": "integer",
+            "nullable": true,
+            "description": "The task the issue belongs to."
           }
         }
       }

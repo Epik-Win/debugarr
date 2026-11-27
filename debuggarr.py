@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 import discord
 from discord.ext import commands
 from api_docs import load_openapi_document, swagger_ui_html
+import issues
 
 DEFAULT_ENV_FILE = Path("/opt/debuggarr/.env")
 DEFAULT_DATA_DIR = Path(os.environ.get("DATA_DIR", "/opt/debuggarr/data"))
@@ -73,6 +74,20 @@ def parse_chat_ids(value: str) -> set[int]:
 
 def utcnow_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def split_message(text: str, limit: int = 2000) -> List[str]:
+    """Discord-sized parts of a message, split at line ends where possible."""
+    parts = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut <= 0:
+            cut = limit
+        parts.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    if text:
+        parts.append(text)
+    return parts
 
 
 def format_mediacheck_review(review_id: str, title: str, media_path: str,
@@ -282,6 +297,7 @@ def init_db() -> None:
             )
             """
         )
+        issues.init_table(conn)
         conn.commit()
     finally:
         conn.close()
@@ -814,6 +830,21 @@ class DeBuggarrClient(commands.Bot):
         self._bottom_check_interval = int(os.getenv("BUG_BOTTOM_CHECK_INTERVAL_SECONDS", "300"))
         self._bottom_grace = datetime.timedelta(hours=24)
 
+        # Issues reported by integrations go to the local AI only when one is
+        # configured explicitly; otherwise straight to the administrator.
+        self._issue_ai = bool(os.getenv("LOCAL_AI_BASE", "").strip() and self._local_ai_model)
+        self._issue_interval = int(os.getenv("ISSUE_CHECK_INTERVAL_SECONDS", "30"))
+        self._issue_ai_tries = max(1, int(os.getenv("ISSUE_AI_ATTEMPTS", "2")))
+        self._issue_ai_timeout = int(os.getenv("ISSUE_AI_TIMEOUT_SECONDS", "180"))
+        self._issue_keep_days = int(os.getenv("ISSUE_KEEP_DAYS", "90"))
+        # Reports a source sends one by one are one task until it goes quiet
+        # this long; an integration's fix gets this long before the task's
+        # message goes out without its outcome.
+        self._issue_gather = int(os.getenv("ISSUE_GATHER_SECONDS", "300"))
+        self._issue_apply_wait = int(os.getenv("ISSUE_APPLY_WAIT_SECONDS", "7200"))
+        self._issue_wakeup = asyncio.Event()
+        self._ai_waiting = False
+
     # --- helpers -----------------------------------------------------------
 
     def _is_admin(self, interaction: discord.Interaction) -> bool:
@@ -867,10 +898,8 @@ class DeBuggarrClient(commands.Bot):
         sent_messages: List[discord.Message] = []
         try:
             dm_channel = user.dm_channel or await user.create_dm()
-            for i in range(0, len(text), 2000):
-                sent_messages.append(
-                    await dm_channel.send(text[i:i + 2000], suppress_embeds=True)
-                )
+            for part in split_message(text):
+                sent_messages.append(await dm_channel.send(part, suppress_embeds=True))
         except Exception as exc:
             print(f"Failed to DM admin: {exc}")
             for sent in sent_messages:
@@ -956,7 +985,10 @@ class DeBuggarrClient(commands.Bot):
                 "/resolve-bug ID — admin only\n"
                 "/fixed-bug ID [description] — admin only\n"
                 "/reopen-bug ID Reason — admin only\n"
-                "/bug ACTION REVIEW_ID — decide an integration review (admin only)"
+                "/bug ACTION REVIEW_ID — decide an integration review (admin only)\n"
+                "/bug set CODE field=\"value\" … — give the values for an issue (admin only)\n"
+                "/bug retry CODE [hint] — the local AI tries an issue again (admin only)\n"
+                "/bug done CODE — close an issue (admin only)"
             ))
             return
 
@@ -1055,9 +1087,19 @@ class DeBuggarrClient(commands.Bot):
 
         if command == "/bug":
             bug_args = argument.split(maxsplit=2)
+            if bug_args == ["issues"]:
+                await self._telegram_send(chat_id, self._open_issue_list())
+                return
             if len(bug_args) < 2:
                 await self._telegram_send(chat_id, "Usage: /bug ACTION REVIEW_ID")
                 return
+            if bug_args[0].lower() in issues.COMMANDS and issues.CODE_PATTERN.fullmatch(bug_args[1].upper()):
+                reply = await self._issue_command(
+                    bug_args[0].lower(), bug_args[1].upper(), bug_args[2] if len(bug_args) > 2 else "",
+                )
+                if reply is not None:
+                    await self._telegram_send(chat_id, reply)
+                    return
             await self._telegram_decide_review(chat_id, bug_args[0].lower(), bug_args[1].upper())
             return
 
@@ -1265,6 +1307,237 @@ class DeBuggarrClient(commands.Bot):
             asyncio.create_task(self._sync_seerr_status(bug, "open"))
         asyncio.create_task(self._reconcile_everything())
 
+    # --- issues: the local AI first, then the administrator (issues.py) -------
+
+    async def _issue_loop(self) -> None:
+        await self.wait_until_ready()
+        while True:
+            try:
+                await self._work_issues()
+            except Exception as exc:
+                print(f"Issue work failed: {exc}")
+            try:
+                await asyncio.wait_for(self._issue_wakeup.wait(), timeout=self._issue_interval)
+            except asyncio.TimeoutError:
+                pass
+            self._issue_wakeup.clear()
+
+    async def _work_issues(self) -> None:
+        """Give each waiting issue to the local AI. Nobody is messaged while a
+        task is worked through; once all of it is settled the administrator
+        gets one message about the whole task, kept up to date afterwards."""
+        conn = get_connection()
+        try:
+            issues.prune(conn, self._issue_keep_days)
+            issues.end_gathering(conn, self._issue_gather)
+            waiting = issues.listing(conn, statuses=("waiting_ai",))
+        finally:
+            conn.close()
+        for issue in waiting:
+            if not await self._try_issue_with_ai(issue):
+                break       # the local AI is unreachable: every issue waits for it
+        await self._tell_outcomes()
+        conn = get_connection()
+        try:
+            tasks = [(task, issues.task_issues(conn, task["id"])) for task in issues.open_tasks(conn)]
+        finally:
+            conn.close()
+        for task, found in tasks:
+            await self._show_task(task, found)
+
+    def _update_task(self, task_id: int, **fields: Any) -> None:
+        conn = get_connection()
+        try:
+            issues.update_task(conn, task_id, **fields)
+        finally:
+            conn.close()
+
+    async def _show_task(self, task: Dict[str, Any], found: List[Dict[str, Any]]) -> None:
+        """Send a settled task's one message, or keep a sent one current: it
+        is edited (no new message) as its issues change, and removed once
+        nothing in it needs the administrator."""
+        if task["reported_at"] is None:
+            if not issues.task_settled(found, self._issue_apply_wait):
+                return
+            if not issues.worth_telling(found):
+                self._update_task(task["id"], finished_at=utcnow_iso())
+                return
+            text = issues.task_message(task["source"], found, self._issue_ai)
+            messages = await self._dm_admin_all(text)
+            if not messages:
+                return      # sent on the next round
+            fields: Dict[str, Any] = {"reported_at": utcnow_iso(), "shown_text": text,
+                                      "dm_message_ids": json.dumps([str(m.id) for m in messages])}
+            if not issues.needs_admin(found):
+                # Nothing to act on: it goes after a day, like a confirmation.
+                expires_at = (datetime.datetime.now(datetime.timezone.utc) + self.DM_REMINDER_TTL).isoformat()
+                for message in messages:
+                    add_dm_reminder(str(message.id), expires_at)
+                fields["finished_at"] = utcnow_iso()
+            self._update_task(task["id"], **fields)
+            print(f"Issue task {task['id']} ({task['source']}): {len(found)} issue(s) reported to the administrator")
+            return
+        if not issues.needs_admin(found):
+            if await self._delete_admin_dm_messages(task["dm_message_ids"]):
+                self._update_task(task["id"], finished_at=utcnow_iso(), dm_message_ids=None)
+            return
+        text = issues.task_message(task["source"], found, self._issue_ai)
+        if text != task["shown_text"] and await self._edit_admin_dm(task["dm_message_ids"], text):
+            self._update_task(task["id"], shown_text=text)
+
+    async def _edit_admin_dm(self, stored_ids: Optional[str], text: str) -> bool:
+        """Edit a sent DM in place (an edit doesn't notify). False if it
+        can't be edited; it is never sent again instead."""
+        try:
+            message_ids = json.loads(stored_ids or "[]")
+        except (json.JSONDecodeError, TypeError):
+            return False
+        user = await self._resolve_admin_user()
+        if user is None or not message_ids:
+            return False
+        try:
+            dm_channel = user.dm_channel or await user.create_dm()
+            message = await dm_channel.fetch_message(int(message_ids[0]))
+            await message.edit(content=text, suppress=True)
+            return True
+        except discord.NotFound:
+            return True     # the administrator removed it; leave it gone
+        except Exception as exc:
+            print(f"Failed to update an issue task's DM: {exc}")
+            return False
+
+    async def _tell_outcomes(self) -> None:
+        """One short reply per issue the administrator acted on, once it has
+        an outcome."""
+        conn = get_connection()
+        try:
+            told = issues.outcomes_to_tell(conn)
+        finally:
+            conn.close()
+        for issue in told:
+            if self._set_issue(issue, (issue["status"],), tell_outcome=0):
+                await self._issue_confirmation(issues.outcome_note(issue))
+
+    def _set_issue(self, issue: Dict[str, Any], expected: Any = None, **fields: Any) -> bool:
+        conn = get_connection()
+        try:
+            return issues.update(conn, issue, expected, **fields)
+        finally:
+            conn.close()
+
+    async def _try_issue_with_ai(self, issue: Dict[str, Any]) -> bool:
+        """One try of the local AI at an issue. False when the AI could not be
+        reached: the issue stays waiting and nobody is told about the outage."""
+        report = issue["report"]
+        if not report["fields"]:
+            self._set_issue(issue, ("waiting_ai",), status="needs_person")
+            return True
+        if not self._issue_ai:
+            history = issue["history"] + [issues.history_entry("debugarr", "no_ai")]
+            self._set_issue(issue, ("waiting_ai",), status="needs_person", history=history)
+            return True
+        reachable, text = await asyncio.to_thread(
+            issues.ask_local_ai, self._local_ai_base, self._local_ai_model,
+            os.getenv("LOCAL_AI_API_KEY", "").strip(), issues.SYSTEM_PROMPT,
+            issues.build_prompt(issue), self._issue_ai_timeout,
+        )
+        if not reachable:
+            if not self._ai_waiting:
+                print(f"Local AI unreachable ({text}); reported issues wait for it")
+                self._ai_waiting = True
+            return False
+        if self._ai_waiting:
+            print("Local AI reachable again; working on the waiting issues")
+            self._ai_waiting = False
+
+        tries = issue["ai_tries"] + 1
+        again = "waiting_ai" if tries < self._issue_ai_tries else "needs_person"
+        reply = issues.parse_ai_reply(text)
+        if reply is None:
+            history = issue["history"] + [issues.history_entry(issues.LOCAL_AI, "unreadable")]
+            self._set_issue(issue, ("waiting_ai",), status=again, history=history, ai_tries=tries)
+            print(f"Issue {issue['code']} ({issue['source']}): the local AI's answer could not be read")
+            return True
+        verdict = issues.check_answer(issue, reply)
+        if verdict["fix"]:
+            history = issue["history"] + [issues.history_entry(
+                issues.LOCAL_AI, "proposed", verdict["explanation"], values=verdict["fix"])]
+            self._set_issue(issue, ("waiting_ai",), status="fix_ready", solution=verdict["fix"],
+                            proposed_by="local-ai", history=history, ai_tries=tries)
+            print(f"Issue {issue['code']} ({issue['source']}): the local AI proposed a fix")
+        elif verdict.get("rejected"):
+            history = issue["history"] + [issues.history_entry(
+                issues.LOCAL_AI, "rejected", verdict["why"], values=verdict.get("values"),
+                repeat=verdict.get("repeat"))]
+            self._set_issue(issue, ("waiting_ai",), status=again, history=history, ai_tries=tries)
+            print(f"Issue {issue['code']} ({issue['source']}): the local AI's answer was not used: {verdict['why']}")
+        else:
+            history = issue["history"] + [issues.history_entry(
+                issues.LOCAL_AI, "no_fix", verdict["why"], ask=verdict["ask"])]
+            self._set_issue(issue, ("waiting_ai",), status="needs_person", history=history, ai_tries=tries)
+            print(f"Issue {issue['code']} ({issue['source']}): the local AI could not fix it")
+        return True
+
+    async def _issue_confirmation(self, text: str) -> None:
+        user = await self._resolve_admin_user()
+        if user is not None:
+            await self._send_temporary(user.dm_channel or await user.create_dm(), text)
+
+    async def _issue_command(self, action: str, code: str, rest: str) -> Optional[str]:
+        """The reply to `set`, `retry`, `done` or `show` for an issue, or None
+        when `code` is no issue's (the command is then someone else's)."""
+        conn = get_connection()
+        try:
+            issue = issues.by_code(conn, code)
+        finally:
+            conn.close()
+        if issue is None:
+            return None
+        report, code = issue["report"], issue["code"]
+        source = report["source"]
+        if action == "show":
+            return issues.person_message(issue, self._issue_ai)
+        if issue["status"] not in issues.ACTIVE:
+            return f"Issue `{code}` is already {issue['status']}."
+
+        if action == "done":
+            history = issue["history"] + [issues.history_entry(issues.PERSON, "closed", rest)]
+            self._set_issue(issue, issues.ACTIVE, status="closed", history=history, tell_outcome=0,
+                            result=rest or "closed by the administrator", closed_at=utcnow_iso())
+            self._issue_wakeup.set()
+            return f"🧹 Closed `{code}`; {source} treats it as done."
+
+        if action == "set":
+            if not report["fields"]:
+                return f"There's nothing to fill in for `{code}`; send `!bug done {code}` once it's handled."
+            try:
+                values = issues.parse_values(rest, report["fields"])
+            except ValueError as exc:
+                return str(exc)
+            history = issue["history"] + [issues.history_entry(issues.PERSON, "person_values", values=values)]
+            self._set_issue(issue, issues.ACTIVE, status="fix_ready",
+                            solution=issues.merge_values(report["fields"], values),
+                            proposed_by="person", history=history, tell_outcome=1)
+            self._issue_wakeup.set()
+            return f"✅ Sent to {source}, which applies them; I'll reply here once it has."
+
+        if not report["fields"]:
+            return f"The local AI has nothing to fill in for `{code}`."
+        if not self._issue_ai:
+            return "No local AI is configured."
+        history = issue["history"] + ([issues.history_entry(issues.PERSON, "hint", rest)] if rest else [])
+        self._set_issue(issue, issues.ACTIVE, status="waiting_ai", history=history, ai_tries=0,
+                        solution=None, proposed_by=None, tell_outcome=1)
+        self._issue_wakeup.set()
+        return (f"🔁 The local AI looks at `{code}` again" + (" with your hint" if rest else "")
+                + "; I'll reply here with the outcome.")
+
+    def _open_issue_list(self) -> str:
+        conn = get_connection()
+        try:
+            return issues.open_list(issues.listing(conn, statuses=("needs_person",)))
+        finally:
+            conn.close()
 
     # --- admin PM commands -----------------------------------------------------
 
@@ -1277,7 +1550,12 @@ class DeBuggarrClient(commands.Bot):
         "`!bug fixed <id> [fix description]` — mark fixed (turns green), auto-removed from the bug channel after 7 days\n"
         "`!bug reopen <id> [reason]` — put a fixed/resolved bug back to open\n"
         "`!bug edit <id> <new description>` — replace the bug's description text\n"
-        "`!bug dismiss <code>` — remove a service notification (e.g. speedtest, MusicAI) from this DM\n\n"
+        "`!bug dismiss <code>` — remove a service notification (e.g. speedtest, MusicAI) from this DM\n"
+        "`!bug issues` — list the issues that need you\n"
+        "`!bug show <code>` — everything known and tried about an issue\n"
+        "`!bug set <code> field=\"value\" …` — give the values for an issue the local AI couldn't fix\n"
+        "`!bug retry <code> [hint]` — have the local AI try an issue again, with your hint\n"
+        "`!bug done <code>` — close an issue (fixed, or fine as it is)\n\n"
         "**Slash commands** (in the server, not DM):\n"
         "`/reopen-bug <id> <reason>` — same as `!bug reopen`, but the reason is required and shown on the bug's card\n"
         "`/resolve-bug <id>` — mark a bug resolved (grey banner)"
@@ -1330,6 +1608,9 @@ class DeBuggarrClient(commands.Bot):
 
     async def _handle_admin_bug_command(self, message: discord.Message, content: str) -> None:
         parts = content.split(maxsplit=3)
+        if len(parts) == 2 and parts[1].lower() == "issues":
+            await self._send_temporary(message.channel, self._open_issue_list())
+            return
         if len(parts) < 3 or parts[1].lower() == "help":
             await self._send_temporary_help(message.channel)
             return
@@ -1341,6 +1622,13 @@ class DeBuggarrClient(commands.Bot):
         if action == "dismiss":
             await self._dismiss_notification(message.channel, bug_id.upper())
             return
+
+        if action in issues.COMMANDS and issues.CODE_PATTERN.fullmatch(bug_id.upper()):
+            reply = await self._issue_command(action, bug_id.upper(), rest)
+            if reply is not None:
+                for part in split_message(reply):
+                    await self._send_temporary(message.channel, part)
+                return
 
         conn = get_connection()
         try:
@@ -1953,12 +2241,9 @@ class DeBuggarrClient(commands.Bot):
 
     # --- Seerr webhook ---------------------------------------------------------
 
-    async def _start_http_api(self) -> None:
-        try:
-            from aiohttp import web
-        except Exception:
-            print("aiohttp not available; HTTP API/Seerr webhook not started")
-            return
+    def _http_app(self) -> Any:
+        """The HTTP API and the Seerr webhook, as an aiohttp application."""
+        from aiohttp import web
 
         async def seerr_handle(request: "web.Request") -> "web.Response":
             print(f"Seerr webhook: received request from {request.remote}")
@@ -2628,7 +2913,161 @@ class DeBuggarrClient(commands.Bot):
                     conn.close()
             return web.json_response({"status": "completed"})
 
-        app = web.Application(middlewares=[api_auth_middleware])
+        # --- Issues: an integration reports what it could not fix; the local
+        # AI tries first, the administrator is messaged when it can't
+        # (issues.py). The integration applies a fix and reports the outcome.
+
+        async def api_report_issue(request: "web.Request") -> "web.Response":
+            try:
+                payload = await request.json()
+            except Exception:
+                return web.json_response({"error": "invalid_json"}, status=400)
+            try:
+                report = issues.validate_report(payload)
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            conn = get_connection()
+            try:
+                issue = issues.save_report(conn, report)
+            finally:
+                conn.close()
+            self._issue_wakeup.set()
+            return web.json_response({
+                "status": issue["status"], "code": issue["code"],
+                "source": issue["source"], "issue_id": issue["issue_id"], "task": issue["task_id"],
+            })
+
+        async def api_report_batch(request: "web.Request") -> "web.Response":
+            """Everything an integration has to report, as one task: the
+            administrator hears about it once, when all of it is settled."""
+            try:
+                payload = await request.json()
+            except Exception:
+                return web.json_response({"error": "invalid_json"}, status=400)
+            if not isinstance(payload, dict):
+                return web.json_response({"error": "expected_json_object"}, status=400)
+            source = str(payload.get("source") or "").strip()
+            if not issues.SOURCE_PATTERN.fullmatch(source):
+                return web.json_response({"error": "invalid source"}, status=400)
+            items = payload.get("issues")
+            if not isinstance(items, list) or not 0 < len(items) <= issues.MAX_BATCH:
+                return web.json_response(
+                    {"error": f"issues must be a list of 1 to {issues.MAX_BATCH} issues"}, status=400)
+            reports = []
+            for index, item in enumerate(items):
+                if isinstance(item, dict):
+                    item = {**item, "source": item.get("source") or source}
+                try:
+                    report = issues.validate_report(item)
+                except ValueError as exc:
+                    return web.json_response({"error": f"issues[{index}]: {exc}"}, status=400)
+                if report["source"] != source:
+                    return web.json_response({"error": f"issues[{index}]: source must be {source}"}, status=400)
+                reports.append(report)
+            conn = get_connection()
+            try:
+                saved = issues.save_batch(conn, source, reports)
+            finally:
+                conn.close()
+            self._issue_wakeup.set()
+            return web.json_response({
+                "source": source,
+                "issues": [{"issue_id": i["issue_id"], "code": i["code"], "status": i["status"],
+                            "task": i["task_id"]} for i in saved],
+            })
+
+        async def api_list_issues(request: "web.Request") -> "web.Response":
+            source = request.query.get("source", "").strip()
+            if source and not issues.SOURCE_PATTERN.fullmatch(source):
+                return web.json_response({"error": "invalid source"}, status=400)
+            statuses = [s.strip() for s in request.query.get("status", "").split(",") if s.strip()]
+            if any(s not in issues.STATUSES for s in statuses):
+                return web.json_response(
+                    {"error": f"status must be among {', '.join(issues.STATUSES)}"}, status=400,
+                )
+            conn = get_connection()
+            try:
+                found = issues.listing(conn, source or None, statuses or None)
+            finally:
+                conn.close()
+            return web.json_response({"issues": [issues.to_api(i) for i in found]})
+
+        def _issue_of(request: "web.Request") -> Optional[Dict[str, Any]]:
+            conn = get_connection()
+            try:
+                return issues.get(conn, request.match_info["source"], request.match_info["issue_id"])
+            finally:
+                conn.close()
+
+        async def api_get_issue(request: "web.Request") -> "web.Response":
+            issue = _issue_of(request)
+            if issue is None:
+                return web.json_response({"error": "not_found"}, status=404)
+            return web.json_response(issues.to_api(issue))
+
+        async def api_issue_result(request: "web.Request") -> "web.Response":
+            """The integration applied a fix (outcome "fixed") or could not
+            (outcome "failed", with why). A failed answer of the local AI goes
+            back to it while it has tries left; otherwise the issue needs a
+            person, which the task's message says."""
+            try:
+                payload = await request.json()
+            except Exception:
+                return web.json_response({"error": "invalid_json"}, status=400)
+            if not isinstance(payload, dict):
+                return web.json_response({"error": "expected_json_object"}, status=400)
+            outcome = str(payload.get("outcome") or "").strip()
+            detail = str(payload.get("detail") or "").strip()[:1000]
+            if outcome not in ("fixed", "failed"):
+                return web.json_response({"error": "outcome must be fixed or failed"}, status=400)
+            if outcome == "failed" and not detail:
+                return web.json_response({"error": "detail is required for a failed fix"}, status=400)
+            issue = _issue_of(request)
+            if issue is None:
+                return web.json_response({"error": "not_found"}, status=404)
+            if outcome == "fixed" and issue["status"] == "fixed":
+                return web.json_response(issues.to_api(issue))
+            if issue["status"] != "fix_ready":
+                return web.json_response({"error": "issue_not_ready"}, status=409)
+            source = issue["source"]
+            if outcome == "fixed":
+                history = issue["history"] + [issues.history_entry(source, "fixed", detail)]
+                self._set_issue(issue, ("fix_ready",), status="fixed", history=history,
+                                result=detail or "fixed", closed_at=utcnow_iso())
+                print(f"Issue {issue['code']} ({source}): fixed")
+            else:
+                history = issue["history"] + [issues.history_entry(
+                    source, "fix_failed", detail, values=issue["solution"])]
+                retry_ai = (issue["proposed_by"] == "local-ai" and self._issue_ai
+                            and issue["ai_tries"] < self._issue_ai_tries)
+                self._set_issue(issue, ("fix_ready",), status="waiting_ai" if retry_ai else "needs_person",
+                                history=history, solution=None, proposed_by=None)
+                print(f"Issue {issue['code']} ({source}): the fix could not be applied: {detail}")
+            self._issue_wakeup.set()
+            return web.json_response(issues.to_api(_issue_of(request)))
+
+        async def api_resolve_issue(request: "web.Request") -> "web.Response":
+            """The integration no longer has the problem (it went away, or was
+            fixed another way): the issue is closed and its task's message
+            updated."""
+            try:
+                payload = await request.json()
+            except Exception:
+                payload = {}
+            detail = str((payload or {}).get("detail") or "").strip()[:1000] if isinstance(payload, dict) else ""
+            issue = _issue_of(request)
+            if issue is None:
+                return web.json_response({"status": "closed", "issue_found": False})
+            if issue["status"] not in issues.ACTIVE:
+                return web.json_response(issues.to_api(issue))
+            history = issue["history"] + [issues.history_entry(issue["source"], "closed", detail)]
+            self._set_issue(issue, issues.ACTIVE, status="closed", history=history, tell_outcome=0,
+                            result=detail or f"closed by {issue['source']}", closed_at=utcnow_iso())
+            self._issue_wakeup.set()
+            return web.json_response(issues.to_api(_issue_of(request)))
+
+        # Large enough for a full batch of issues, each with its evidence.
+        app = web.Application(middlewares=[api_auth_middleware], client_max_size=12 * 1024 * 1024)
         app.router.add_post(self._seerr_webhook_path, seerr_handle)
         app.router.add_get("/api/docs", api_docs)
         app.router.add_get("/api/openapi.json", api_openapi)
@@ -2652,12 +3091,26 @@ class DeBuggarrClient(commands.Bot):
         app.router.add_post(
             "/api/reviews/{review_id}/withdraw", api_withdraw_integration_review,
         )
+        app.router.add_post("/api/issues", api_report_issue)
+        app.router.add_post("/api/issues/batch", api_report_batch)
+        app.router.add_get("/api/issues", api_list_issues)
+        app.router.add_get("/api/issues/{source}/{issue_id}", api_get_issue)
+        app.router.add_post("/api/issues/{source}/{issue_id}/result", api_issue_result)
+        app.router.add_post("/api/issues/{source}/{issue_id}/resolve", api_resolve_issue)
         app.router.add_post("/api/mediacheck/reviews", api_create_mediacheck_review)
         app.router.add_get("/api/mediacheck/reviews", api_list_mediacheck_decisions)
         app.router.add_post(
             "/api/mediacheck/reviews/{review_id}/complete", api_complete_mediacheck_review,
         )
-        runner = web.AppRunner(app)
+        return app
+
+    async def _start_http_api(self) -> None:
+        try:
+            from aiohttp import web
+        except Exception:
+            print("aiohttp not available; HTTP API/Seerr webhook not started")
+            return
+        runner = web.AppRunner(self._http_app())
 
         async def _run() -> None:
             try:
@@ -2741,6 +3194,7 @@ class DeBuggarrClient(commands.Bot):
         asyncio.create_task(self._start_http_api())
         asyncio.create_task(self._bottom_check_loop())
         asyncio.create_task(self._fixed_bug_cleanup_loop())
+        asyncio.create_task(self._issue_loop())
         asyncio.create_task(self._reassert_bug_order())
         if self._telegram_token:
             asyncio.create_task(self._telegram_poll_loop())
