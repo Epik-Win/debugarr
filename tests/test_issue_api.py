@@ -252,6 +252,53 @@ class IssueApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.bot._issue_command("done", "IAAAAAA", ""))
         self.assertIn("No issue needs you", self.bot._open_issue_list())
 
+    async def test_a_hint_waits_for_the_integrations_evidence_then_the_ai_uses_it(self):
+        await self.call("POST", "/api/issues", report(evidence_for_hints=True))
+        await self.work(fixable=False, explanation="Unclear.")
+        code = (await self.issue())["code"]
+        await self.bot._issue_command("retry", code, 'this song is called "Hold Fast"')
+        self.assertEqual((await self.issue())["status"], "waiting_evidence")
+        prompts = []
+
+        def ask(base, model, key, system, prompt, timeout):
+            prompts.append((system, prompt))
+            return True, json.dumps({"fixable": True, "values": {"artist": "Lakeview", "album": "Echoes",
+                                                                 "title": "Hold Fast"}})
+        with mock.patch.object(issues, "ask_local_ai", side_effect=ask):
+            await self.bot._work_issues()                          # the AI waits for the evidence
+            self.assertEqual(prompts, [])
+            found = {"for_the_hint": {"hint": "Hold Fast", "catalogue": [
+                {"artist": "Lakeview", "title": "Hold Fast", "album": "Echoes", "length_seconds": 184}]}}
+            issue = await self.call("POST", "/api/issues/music-app/song-42/evidence", {"evidence": found})
+            self.assertEqual(issue["status"], "waiting_ai")
+            await self.bot._work_issues()
+        self.assertIn("hints_from_the_administrator come from the person who knows", prompts[0][0])
+        self.assertIn('"Echoes"', prompts[0][1])
+        issue = await self.issue()
+        self.assertEqual((issue["status"], issue["solution"]["title"], issue["solution"]["album"]),
+                         ("fix_ready", "Hold Fast", "Echoes"))
+        self.assertIn("looked up evidence for the hint", [e for e in issue["history"] if e["step"] == "evidence"][0]["result"])
+        # Evidence only fits an issue waiting for it.
+        await self.call("POST", "/api/issues/music-app/song-42/evidence", {"evidence": found}, status=409)
+
+    async def test_a_hint_whose_evidence_never_comes_goes_to_the_ai_after_the_wait(self):
+        await self.call("POST", "/api/issues", report(evidence_for_hints=True))
+        await self.work(fixable=False, explanation="Unclear.")
+        code = (await self.issue())["code"]
+        await self.bot._issue_command("retry", code, "it is by Second Singer")
+        self.bot._issue_evidence_wait = 0
+        await self.work(fixable=True, values={"artist": "Second Singer", "album": "Rain"})
+        issue = await self.issue()
+        self.assertEqual((issue["status"], issue["solution"]["artist"]), ("fix_ready", "Second Singer"))
+        self.assertTrue(any(e["step"] == "no_evidence" for e in issue["history"]))
+
+    async def test_an_integration_that_cannot_look_up_evidence_goes_straight_to_the_ai(self):
+        await self.call("POST", "/api/issues", report())
+        await self.work(fixable=False, explanation="Unclear.")
+        await self.bot._issue_command("retry", (await self.issue())["code"], "it is by Second Singer")
+        self.assertEqual((await self.issue())["status"], "waiting_ai")
+        await self.call("POST", "/api/issues/music-app/song-42/evidence", {"evidence": {"x": 1}}, status=409)
+
     async def test_an_issue_without_a_fix_goes_straight_to_a_person(self):
         await self.call("POST", "/api/issues", report(fix=None, needs_person="Add a cover in Plex."))
         with mock.patch.object(issues, "ask_local_ai") as ask:

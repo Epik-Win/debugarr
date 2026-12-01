@@ -724,6 +724,7 @@
                           "status": {
                             "type": "string",
                             "enum": [
+                              "waiting_evidence",
                               "waiting_ai",
                               "fix_ready",
                               "needs_person",
@@ -826,6 +827,7 @@
                     "status": {
                       "type": "string",
                       "enum": [
+                        "waiting_evidence",
                         "waiting_ai",
                         "fix_ready",
                         "needs_person",
@@ -1150,6 +1152,63 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/issues/{source}/{issue_id}/evidence": {
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "Add evidence looked up for the administrator's hint",
+        "description": "Only while the issue is waiting_evidence (its report has evidence_for_hints and the administrator gave a hint). The evidence is merged into the report's and the local AI tries again.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IssueSource"
+          },
+          {
+            "$ref": "#/components/parameters/IssueId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "evidence"
+                ],
+                "properties": {
+                  "evidence": {
+                    "type": "object",
+                    "description": "Merged into the report's evidence (100 KB in all at most)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The issue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issue"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         }
       }
@@ -1651,6 +1710,11 @@
             "type": "string",
             "maxLength": 500,
             "description": "An http(s) link to the item, shown to the administrator."
+          },
+          "evidence_for_hints": {
+            "type": "boolean",
+            "default": false,
+            "description": "The integration can look up evidence for an administrator's hint (POST …/evidence) before the local AI tries again."
           }
         }
       },
@@ -1670,6 +1734,7 @@
           "status": {
             "type": "string",
             "enum": [
+              "waiting_evidence",
               "waiting_ai",
               "fix_ready",
               "needs_person",

@@ -15,6 +15,9 @@ removed once nothing in it needs the administrator. The administrator can
 reply with the values, a hint for another try, or that an issue is done.
 
 Statuses:
+    waiting_evidence  the administrator gave a hint and the integration (whose
+                  report says it can, "evidence_for_hints") looks up evidence
+                  for it; after EVIDENCE_WAIT the local AI tries without it
     waiting_ai    the local AI has not answered yet; an unreachable AI is
                   waited for, never reported to the administrator
     fix_ready     a fix waits for the integration to apply it
@@ -44,7 +47,7 @@ ISSUE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 FIELD_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,31}")
 CODE_PATTERN = re.compile(r"I[A-Z2-7]{6,10}")
 
-ACTIVE = ("waiting_ai", "fix_ready", "needs_person")
+ACTIVE = ("waiting_evidence", "waiting_ai", "fix_ready", "needs_person")
 STATUSES = ACTIVE + ("fixed", "closed")
 COMMANDS = ("set", "retry", "done", "show")
 MAX_BATCH = 100
@@ -104,6 +107,12 @@ def validate_report(payload: Any) -> Dict[str, Any]:
         "needs_person": _text(payload, "needs_person", 1000),
         "link": _text(payload, "link", 500),
     }
+    evidence_for_hints = payload.get("evidence_for_hints", False)
+    if not isinstance(evidence_for_hints, bool):
+        raise ValueError("evidence_for_hints must be true or false")
+    # The integration can look up evidence for an administrator's hint
+    # (POST …/evidence) before the local AI tries again.
+    report["evidence_for_hints"] = evidence_for_hints
     if report["link"] and not re.match(r"https?://", report["link"]):
         raise ValueError("link must be an http(s) URL")
 
@@ -396,6 +405,34 @@ def update(conn: sqlite3.Connection, issue: Dict[str, Any], expected: Optional[I
     return cursor.rowcount > 0
 
 
+def add_evidence(conn: sqlite3.Connection, issue: Dict[str, Any], evidence: Dict[str, Any]) -> bool:
+    """Evidence the integration looked up for the administrator's hint, merged
+    into the report's evidence; the local AI then tries again. True if added."""
+    if not isinstance(evidence, dict) or not evidence:
+        raise ValueError("evidence must be a non-empty JSON object")
+    report = dict(issue["report"])
+    merged = dict(report.get("evidence") or {})
+    merged.update(evidence)
+    if len(json.dumps(merged)) > MAX_EVIDENCE_BYTES:
+        raise ValueError("the evidence would be larger than 100 KB")
+    report["evidence"] = merged
+    history = issue["history"] + [history_entry(issue["source"], "evidence",
+                                                "looked up evidence for the hint: " + ", ".join(sorted(evidence)))]
+    return update(conn, issue, ("waiting_evidence",), report=report, history=history, status="waiting_ai")
+
+
+def end_evidence_wait(conn: sqlite3.Connection, seconds: int) -> int:
+    """Issues whose evidence for a hint hasn't come within `seconds` go to the
+    local AI without it. Returns how many."""
+    moved = 0
+    for issue in listing(conn, statuses=("waiting_evidence",)):
+        if _age_seconds(issue["updated_at"]) >= seconds:
+            history = issue["history"] + [history_entry(issue["source"], "no_evidence",
+                                                        "looked up nothing for the hint in time")]
+            moved += update(conn, issue, ("waiting_evidence",), status="waiting_ai", history=history)
+    return moved
+
+
 def prune(conn: sqlite3.Connection, keep_days: int) -> int:
     """Forget fixed and closed issues older than `keep_days`, and finished
     tasks none of whose issues are left."""
@@ -449,6 +486,11 @@ SYSTEM_PROMPT = (
     "- If the evidence does not settle the answer, or two answers fit it equally well, say it "
     "is not fixable.\n"
     "- Earlier tries and what became of them are listed; never repeat an answer that failed.\n"
+    "- hints_from_the_administrator come from the person who knows the answer: they outrank "
+    "everything else. Build the answer on them, and take only what a hint leaves open from the "
+    "evidence that agrees with it (a catalogue entry with the hinted title, near the file's length). "
+    "Never answer with a value the hint says is wrong, and never fall back to an answer the hint "
+    "contradicts.\n"
     "Reply with JSON only, in one of these two forms:\n"
     '{"fixable": true, "values": {"<field>": "<value>"}, "explanation": "<what was wrong and '
     'which evidence shows each right value, in one or two sentences>"}\n'
@@ -487,6 +529,10 @@ def _tried(issue: Dict[str, Any], for_person: bool = False) -> List[str]:
             lines.append(f"You: hint — {result}")
         elif step == "reported_again":
             lines.append(f"{source}: the problem came back — {result}")
+        elif step == "evidence":
+            lines.append(f"{source}: {result}")
+        elif step == "no_evidence":
+            lines.append(f"{source}: {result}")
     return lines
 
 
@@ -753,7 +799,7 @@ def task_settled(found: List[Dict[str, Any]], apply_wait_seconds: int) -> bool:
     if not found:
         return False
     for issue in found:
-        if issue["status"] == "waiting_ai":
+        if issue["status"] in ("waiting_ai", "waiting_evidence"):
             return False
         if issue["status"] == "fix_ready" and _age_seconds(issue["updated_at"]) < apply_wait_seconds:
             return False

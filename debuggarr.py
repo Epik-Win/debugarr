@@ -842,6 +842,8 @@ class DeBuggarrClient(commands.Bot):
         # message goes out without its outcome.
         self._issue_gather = int(os.getenv("ISSUE_GATHER_SECONDS", "300"))
         self._issue_apply_wait = int(os.getenv("ISSUE_APPLY_WAIT_SECONDS", "7200"))
+        # How long an integration has to look up evidence for a hint.
+        self._issue_evidence_wait = int(os.getenv("ISSUE_EVIDENCE_WAIT_SECONDS", "1800"))
         self._issue_wakeup = asyncio.Event()
         self._ai_waiting = False
 
@@ -1330,6 +1332,7 @@ class DeBuggarrClient(commands.Bot):
         try:
             issues.prune(conn, self._issue_keep_days)
             issues.end_gathering(conn, self._issue_gather)
+            issues.end_evidence_wait(conn, self._issue_evidence_wait)
             waiting = issues.listing(conn, statuses=("waiting_ai",))
         finally:
             conn.close()
@@ -1526,7 +1529,10 @@ class DeBuggarrClient(commands.Bot):
         if not self._issue_ai:
             return "No local AI is configured."
         history = issue["history"] + ([issues.history_entry(issues.PERSON, "hint", rest)] if rest else [])
-        self._set_issue(issue, issues.ACTIVE, status="waiting_ai", history=history, ai_tries=0,
+        # A hint names something the evidence may not hold yet: an integration
+        # that can look it up gets the chance first.
+        status = "waiting_evidence" if rest and report.get("evidence_for_hints") else "waiting_ai"
+        self._set_issue(issue, issues.ACTIVE, status=status, history=history, ai_tries=0,
                         solution=None, proposed_by=None, tell_outcome=1)
         self._issue_wakeup.set()
         return (f"🔁 The local AI looks at `{code}` again" + (" with your hint" if rest else "")
@@ -3005,6 +3011,35 @@ class DeBuggarrClient(commands.Bot):
                 return web.json_response({"error": "not_found"}, status=404)
             return web.json_response(issues.to_api(issue))
 
+        async def api_issue_evidence(request: "web.Request") -> "web.Response":
+            """Evidence the integration looked up for the administrator's hint
+            ({"evidence": {...}}, merged into the report's); the local AI then
+            tries again."""
+            try:
+                payload = await request.json()
+            except Exception:
+                return web.json_response({"error": "invalid_json"}, status=400)
+            if not isinstance(payload, dict):
+                return web.json_response({"error": "expected_json_object"}, status=400)
+            issue = _issue_of(request)
+            if issue is None:
+                return web.json_response({"error": "not_found"}, status=404)
+            if issue["status"] != "waiting_evidence":
+                return web.json_response({"error": "issue_not_waiting_for_evidence"}, status=409)
+            conn = get_connection()
+            try:
+                added = issues.add_evidence(conn, issue, payload.get("evidence"))
+                issue = issues.get(conn, issue["source"], issue["issue_id"])
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            finally:
+                conn.close()
+            if not added:
+                return web.json_response({"error": "issue_not_waiting_for_evidence"}, status=409)
+            print(f"Issue {issue['code']} ({issue['source']}): evidence for the hint added")
+            self._issue_wakeup.set()
+            return web.json_response(issues.to_api(issue))
+
         async def api_issue_result(request: "web.Request") -> "web.Response":
             """The integration applied a fix (outcome "fixed") or could not
             (outcome "failed", with why). A failed answer of the local AI goes
@@ -3096,6 +3131,7 @@ class DeBuggarrClient(commands.Bot):
         app.router.add_get("/api/issues", api_list_issues)
         app.router.add_get("/api/issues/{source}/{issue_id}", api_get_issue)
         app.router.add_post("/api/issues/{source}/{issue_id}/result", api_issue_result)
+        app.router.add_post("/api/issues/{source}/{issue_id}/evidence", api_issue_evidence)
         app.router.add_post("/api/issues/{source}/{issue_id}/resolve", api_resolve_issue)
         app.router.add_post("/api/mediacheck/reviews", api_create_mediacheck_review)
         app.router.add_get("/api/mediacheck/reviews", api_list_mediacheck_decisions)

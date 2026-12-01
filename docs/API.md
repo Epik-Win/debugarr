@@ -59,6 +59,7 @@ All `/api/*` operations below require the API secret.
 | `GET` | `/api/issues?source={source}&status={statuses}` | List issues; `status` is comma-separated |
 | `GET` | `/api/issues/{source}/{issue_id}` | Get one issue |
 | `POST` | `/api/issues/{source}/{issue_id}/result` | Report the outcome of applying a fix |
+| `POST` | `/api/issues/{source}/{issue_id}/evidence` | Add evidence looked up for the administrator's hint |
 | `POST` | `/api/issues/{source}/{issue_id}/resolve` | Close an issue the integration no longer has |
 | `POST` | `/api/mediacheck/reviews` | Create a Mediacheck replacement review |
 | `GET` | `/api/mediacheck/reviews` | Read confirmed or denied Mediacheck decisions |
@@ -154,6 +155,7 @@ sent again, and it is removed once nothing in it needs the administrator.
 
 | Status | Meaning |
 | --- | --- |
+| `waiting_evidence` | The administrator gave a hint and the integration (its report has `"evidence_for_hints": true`) looks up evidence for it. After `ISSUE_EVIDENCE_WAIT_SECONDS` (1800) the local AI tries without it. |
 | `waiting_ai` | The local AI has not answered yet. While it can't be reached, the issue waits and nobody is messaged. |
 | `fix_ready` | `solution` holds values for the integration to apply; `proposed_by` is `local-ai` or `person`. |
 | `needs_person` | The local AI could not settle it; the task's message asks the administrator. |
@@ -215,6 +217,24 @@ curl -X POST http://localhost:8095/api/issues/music-app/song-42/result \
   -H "Content-Type: application/json" \
   -d '{"outcome": "failed", "detail": "No release lists that song at this length."}'
 ```
+
+An administrator's hint (`!bug retry <code> <hint>`) can name something the
+evidence doesn't hold yet ("this song is called …"). An integration that can
+look things up says so with `"evidence_for_hints": true` in its report; after a
+hint the issue then waits in `waiting_evidence`. Poll for it with the other
+statuses (`status=fix_ready,closed,waiting_evidence`), read the hint in the
+issue's `history` (step `hint`), and send what you found:
+
+```sh
+curl -X POST http://localhost:8095/api/issues/music-app/song-42/evidence \
+  -H "X-API-Key: $API_SECRET" \
+  -H "Content-Type: application/json" \
+  -d '{"evidence": {"for_the_hint": {"catalogue": [{"artist": "…", "title": "…", "length_seconds": 184}]}}}'
+```
+
+It is merged into the report's evidence and the local AI tries again. The AI is
+told that the administrator's hints outrank everything else: it builds its
+answer on them and takes only what a hint leaves open from the evidence.
 
 `failed` requires a `detail`. A failed answer of the local AI goes back to it
 while it has tries left (`ISSUE_AI_ATTEMPTS`, 2 by default); otherwise the
