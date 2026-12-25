@@ -1,0 +1,50 @@
+# Debugarr next to the rest of a media stack. Copy .env.example to .env first.
+services:
+  debugarr:
+    image: ghcr.io/epik-win/debugarr:2
+    container_name: debugarr
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Container logs are read through the proxy below, not the Docker socket.
+      DOCKER_HOST: tcp://debugarr-docker:2375
+    volumes:
+      - ./data:/data
+    networks:
+      - default
+      - debugarr-docker
+    # Other containers on the default network reach the API at
+    # http://debugarr:8095. Publish the port only for callers outside Docker,
+    # and only on this machine:
+    # ports:
+    #   - "127.0.0.1:8095:8095"
+    depends_on:
+      - debugarr-docker
+
+  # Lets Debugarr look up a container and read its logs, and nothing else:
+  # only these three GET requests pass. Looking up a container also shows its
+  # environment variables, which often hold secrets, so the proxy sits on a
+  # network of its own that only Debugarr joins and answers only Debugarr.
+  # Leave out this service, the network and DOCKER_HOST if you don't want
+  # logs collected.
+  debugarr-docker:
+    image: wollomatic/socket-proxy:1
+    container_name: debugarr-docker
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - "-listenip=0.0.0.0"
+      - "-allowfrom=debugarr"
+      - "-allowGET=(/v1\\..{1,2})?/(version|containers/[^/]+/(json|logs))"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - debugarr-docker
+
+networks:
+  debugarr-docker:
+    internal: true

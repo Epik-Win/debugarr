@@ -1,0 +1,2053 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Debugarr API",
+    "version": "1.0.0",
+    "description": "HTTP API for bug reports, integration notifications, review workflows, and issues the local AI tries to fix before the administrator is asked. API_SECRET may call everything; a key from API_KEYS belongs to one integration and may only use the issue, review and notification operations for its own source. Errors are JSON objects with a stable `error` code and a `message`. Paths and fields stay compatible within a major version."
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "The Debugarr host and configured HTTP API port"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Service",
+      "description": "Health and status."
+    },
+    {
+      "name": "Bugs",
+      "description": "Read and manage bug reports and their diagnostic bundles."
+    },
+    {
+      "name": "Notifications",
+      "description": "Send administrator notifications and resolve them when no longer actionable."
+    },
+    {
+      "name": "Integration reviews",
+      "description": "Create reviews that require an administrator decision and collect decisions."
+    },
+    {
+      "name": "Issues",
+      "description": "Report problems an integration could not fix. The local AI tries first; the administrator gets one message per task once all of it is settled."
+    },
+    {
+      "name": "Webhooks",
+      "description": "Incoming Seerr issue notifications."
+    },
+    {
+      "name": "Documentation",
+      "description": "Interactive API documentation."
+    }
+  ],
+  "security": [
+    {
+      "Bearer": []
+    },
+    {
+      "ApiKeyHeader": []
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "Service"
+        ],
+        "summary": "Whether the bot is connected to Discord",
+        "security": [],
+        "description": "For container health checks. No key needed, no details given.",
+        "responses": {
+          "200": {
+            "description": "Connected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "example": "ok"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Still starting, or disconnected"
+          }
+        }
+      }
+    },
+    "/api/status": {
+      "get": {
+        "tags": [
+          "Service"
+        ],
+        "summary": "Version, what is switched on, and what is waiting",
+        "responses": {
+          "200": {
+            "description": "Status report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "version": {
+                      "type": "string"
+                    },
+                    "discord": {
+                      "type": "object",
+                      "properties": {
+                        "connected": {
+                          "type": "boolean"
+                        },
+                        "server_found": {
+                          "type": "boolean"
+                        },
+                        "bug_channel_found": {
+                          "type": "boolean"
+                        }
+                      }
+                    },
+                    "features": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "boolean"
+                      }
+                    },
+                    "open_bugs": {
+                      "type": "integer"
+                    },
+                    "issues": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "integer"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ApiSecretMissing"
+          }
+        }
+      }
+    },
+    "/api/docs": {
+      "get": {
+        "tags": [
+          "Documentation"
+        ],
+        "summary": "Open the API reference (interactive when Swagger UI can load)",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Swagger UI HTML"
+          }
+        }
+      }
+    },
+    "/api/openapi.json": {
+      "get": {
+        "tags": [
+          "Documentation"
+        ],
+        "summary": "Download the OpenAPI definition",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OpenAPI document"
+          }
+        }
+      }
+    },
+    "/api/bugs": {
+      "get": {
+        "tags": [
+          "Bugs"
+        ],
+        "summary": "List bug reports",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated statuses: open, fixed, resolved, archived.",
+            "example": "open,fixed"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bug report list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "bugs",
+                    "total"
+                  ],
+                  "properties": {
+                    "bugs": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Bug"
+                      }
+                    },
+                    "total": {
+                      "type": "integer",
+                      "description": "How many match, whatever the page."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ApiSecretMissing"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Bugs"
+        ],
+        "summary": "File a bug report from a service",
+        "description": "The report gets a card on the bug board like any other, and the administrator is told.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "title",
+                  "description"
+                ],
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "description": {
+                    "type": "string",
+                    "maxLength": 4000
+                  },
+                  "reporter": {
+                    "type": "string",
+                    "maxLength": 100,
+                    "description": "Shown as Reported by; defaults to A service."
+                  },
+                  "topic": {
+                    "type": "string",
+                    "description": "One of the configured report topics."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The new bug report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bug"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/api/bugs/{bug_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/BugId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "Bugs"
+        ],
+        "summary": "Get a bug report",
+        "responses": {
+          "200": {
+            "description": "Bug report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bug"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Bugs"
+        ],
+        "summary": "Remove a bug report",
+        "description": "Deletes the bug record and its Discord/administrator messages when possible.",
+        "responses": {
+          "200": {
+            "description": "Bug removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "example": "removed"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "Bugs"
+        ],
+        "summary": "Change a bug's title or description",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "minProperties": 1,
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "description": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4000
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated bug report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bug"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/bugs/{bug_id}/bundle": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/BugId"
+        }
+      ],
+      "get": {
+        "tags": [
+          "Bugs"
+        ],
+        "summary": "List diagnostic bundle files",
+        "responses": {
+          "200": {
+            "description": "Bundle files; an empty bundle is returned when no directory exists.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "files": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "size": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/bugs/{bug_id}/bundle/{filename}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/BugId"
+        },
+        {
+          "name": "filename",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          },
+          "description": "A filename returned by the bundle-list endpoint."
+        }
+      ],
+      "get": {
+        "tags": [
+          "Bugs"
+        ],
+        "summary": "Read a diagnostic bundle file",
+        "responses": {
+          "200": {
+            "description": "Plain-text file contents",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/bugs/{bug_id}/fixed": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/BugId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "Bugs"
+        ],
+        "summary": "Mark a bug fixed",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "description": {
+                    "type": "string",
+                    "description": "Optional fix description."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated bug report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bug"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "description": "The card turns green and stays in the bug channel for 7 days; a linked Seerr issue is resolved too."
+      }
+    },
+    "/api/bugs/{bug_id}/resolve": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/BugId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "Bugs"
+        ],
+        "summary": "Close a bug without a fix",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "description": "Optional reason, shown on the card."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated bug report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bug"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "description": "The card turns grey and stays in the bug channel for 7 days; a linked Seerr issue is resolved too."
+      }
+    },
+    "/api/bugs/{bug_id}/reopen": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/BugId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "Bugs"
+        ],
+        "summary": "Reopen a bug",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "description": "Optional reason shown with the reopened report."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated bug report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bug"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/notify": {
+      "post": {
+        "tags": [
+          "Notifications"
+        ],
+        "summary": "Send a private administrator notification",
+        "description": "Notifications with the same active source and notification_id are idempotent. Include both fields if the caller will later resolve the notification.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotificationRequest"
+              },
+              "example": {
+                "source": "library-scanner",
+                "notification_id": "job-123",
+                "message": "A media check needs attention."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Notification sent or already active",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "example": "sent"
+                    },
+                    "message_id": {
+                      "type": "string"
+                    },
+                    "notification_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "502": {
+            "$ref": "#/components/responses/UpstreamFailure"
+          }
+        }
+      }
+    },
+    "/api/notify/{source}/{notification_id}/resolve": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/Source"
+        },
+        {
+          "$ref": "#/components/parameters/NotificationId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "Notifications"
+        ],
+        "summary": "Resolve and remove a private notification",
+        "responses": {
+          "200": {
+            "description": "Notification resolved; notification_found is false when it was not tracked.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "example": "resolved"
+                    },
+                    "notification_found": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "$ref": "#/components/responses/UpstreamFailure"
+          }
+        }
+      }
+    },
+    "/api/reviews": {
+      "get": {
+        "tags": [
+          "Integration reviews"
+        ],
+        "summary": "List administrator decisions for an integration",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReviewSource"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "decided",
+                "completed"
+              ],
+              "default": "decided"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching reviews",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "reviews": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/IntegrationReview"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Integration reviews"
+        ],
+        "summary": "Create an administrator decision request",
+        "description": "Review IDs are idempotent for the same source. A conflicting source returns 409. Actions become the administrator's available commands.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IntegrationReviewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Review created or its current state returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string"
+                    },
+                    "review_id": {
+                      "type": "string"
+                    },
+                    "source": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/UpstreamFailure"
+          }
+        }
+      }
+    },
+    "/api/reviews/{review_id}/complete": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ReviewId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "Integration reviews"
+        ],
+        "summary": "Complete a decided integration review",
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Result"
+        },
+        "responses": {
+          "200": {
+            "description": "Review completed"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/UpstreamFailure"
+          }
+        }
+      }
+    },
+    "/api/reviews/{review_id}/withdraw": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ReviewId"
+        }
+      ],
+      "post": {
+        "tags": [
+          "Integration reviews"
+        ],
+        "summary": "Withdraw an unanswered integration review",
+        "description": "Use this when the review should be removed before the administrator decides. A decided review returns 409.",
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Result"
+        },
+        "responses": {
+          "200": {
+            "description": "Review withdrawn or already completed"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/UpstreamFailure"
+          }
+        }
+      }
+    },
+    "/api/issues/batch": {
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "Report a batch of issues as one task",
+        "description": "Everything an integration has to report at once. The batch is one task, taking no more reports: the administrator gets one message about it once every issue has an outcome, and that message is edited afterwards instead of sent again.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "source",
+                  "issues"
+                ],
+                "properties": {
+                  "source": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{1,39}$"
+                  },
+                  "issues": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {
+                      "$ref": "#/components/schemas/IssueRequest"
+                    },
+                    "description": "Each issue's source may be left out; it must match the batch's."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Each issue's code, status and task",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "source": {
+                      "type": "string"
+                    },
+                    "issues": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "issue_id": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "waiting_evidence",
+                              "waiting_ai",
+                              "fix_ready",
+                              "needs_person",
+                              "fixed",
+                              "closed"
+                            ]
+                          },
+                          "task": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      }
+    },
+    "/api/issues": {
+      "get": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "List issues",
+        "parameters": [
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]{1,39}$"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated statuses.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "fix_ready,closed"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching issues, oldest change first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "issues": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Issue"
+                      }
+                    },
+                    "total": {
+                      "type": "integer",
+                      "description": "How many match, whatever the page."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "Report one issue the integration could not fix",
+        "description": "The issue joins its source's task, which takes reports until the source has been quiet for ISSUE_GATHER_SECONDS. The local AI tries to fill in the fix's fields from the evidence (waiting while it is unreachable). An answer that holds up becomes fix_ready for the integration to apply. Once every issue of the task has an outcome, the administrator gets one message about the whole task: what was fixed, and what needs a person and why.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The issue's state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "waiting_evidence",
+                        "waiting_ai",
+                        "fix_ready",
+                        "needs_person",
+                        "fixed",
+                        "closed"
+                      ]
+                    },
+                    "code": {
+                      "type": "string"
+                    },
+                    "source": {
+                      "type": "string"
+                    },
+                    "issue_id": {
+                      "type": "string"
+                    },
+                    "task": {
+                      "type": "integer",
+                      "description": "The task the issue belongs to."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          }
+        }
+      }
+    },
+    "/api/issues/{source}/{issue_id}": {
+      "get": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "Get one issue",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IssueSource"
+          },
+          {
+            "$ref": "#/components/parameters/IssueId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The issue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issue"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/issues/{source}/{issue_id}/result": {
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "Report the outcome of applying a fix",
+        "description": "Only while the issue is fix_ready. A failed answer of the local AI goes back to it while it has tries left (ISSUE_AI_ATTEMPTS); otherwise the task's message asks the administrator with what failed.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IssueSource"
+          },
+          {
+            "$ref": "#/components/parameters/IssueId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "outcome"
+                ],
+                "properties": {
+                  "outcome": {
+                    "type": "string",
+                    "enum": [
+                      "fixed",
+                      "failed"
+                    ]
+                  },
+                  "detail": {
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "What was done, or why it failed (required when failed)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The issue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issue"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/UpstreamFailure"
+          }
+        }
+      }
+    },
+    "/api/issues/{source}/{issue_id}/resolve": {
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "Close an issue the integration no longer has",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IssueSource"
+          },
+          {
+            "$ref": "#/components/parameters/IssueId"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "detail": {
+                    "type": "string",
+                    "maxLength": 1000
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The closed issue, or issue_found false for an unknown one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Issue"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "status": {
+                          "type": "string"
+                        },
+                        "issue_found": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "502": {
+            "$ref": "#/components/responses/UpstreamFailure"
+          }
+        }
+      }
+    },
+    "/api/issues/{source}/{issue_id}/evidence": {
+      "post": {
+        "tags": [
+          "Issues"
+        ],
+        "summary": "Add evidence looked up for the administrator's hint",
+        "description": "Only while the issue is waiting_evidence (its report has evidence_for_hints and the administrator gave a hint). The evidence is merged into the report's and the local AI tries again.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IssueSource"
+          },
+          {
+            "$ref": "#/components/parameters/IssueId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "evidence"
+                ],
+                "properties": {
+                  "evidence": {
+                    "type": "object",
+                    "description": "Merged into the report's evidence (100 KB in all at most)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The issue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Issue"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/debugarr/seerr-webhook": {
+      "post": {
+        "tags": [
+          "Webhooks"
+        ],
+        "summary": "Receive a Seerr issue report",
+        "description": "The default path is /debugarr/seerr-webhook; set SEERR_WEBHOOK_PATH to change it. The webhook needs SEERR_WEBHOOK_SECRET: without it every request is answered with 503. Only issue notifications are used: a new issue becomes a bug report, and resolving or reopening it in Seerr closes or reopens that report.",
+        "security": [
+          {
+            "WebhookSecret": []
+          },
+          {
+            "WebhookSecretHeader": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Seerr issue webhook payload. Debugarr accepts the supported fields and derives the media title and reporter from the event.",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Webhook accepted or ignored"
+          },
+          "202": {
+            "description": "Webhook accepted but no Discord server could be resolved"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "description": "SEERR_WEBHOOK_SECRET is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "Bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "`Authorization: Bearer <key>` (the bare key is accepted too)."
+      },
+      "ApiKeyHeader": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key",
+        "description": "The key in its own header."
+      },
+      "WebhookSecret": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "`Authorization: Bearer <SEERR_WEBHOOK_SECRET>` (the bare value is accepted too)."
+      },
+      "WebhookSecretHeader": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Webhook-Secret",
+        "description": "The webhook secret in its own header."
+      }
+    },
+    "parameters": {
+      "BugId": {
+        "name": "bug_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Source": {
+        "name": "source",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "NotificationId": {
+        "name": "notification_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ReviewId": {
+        "name": "review_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ReviewSource": {
+        "name": "source",
+        "in": "query",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{1,39}$"
+        }
+      },
+      "IssueSource": {
+        "name": "source",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{1,39}$"
+        }
+      },
+      "IssueId": {
+        "name": "issue_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+        }
+      },
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "description": "Entries to return; everything when left out."
+      },
+      "Offset": {
+        "name": "offset",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "description": "Entries to skip."
+      }
+    },
+    "requestBodies": {
+      "Result": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "result"
+              ],
+              "properties": {
+                "result": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1500
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "error",
+          "message"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "A stable code, such as not_found, forbidden or invalid_request.",
+            "example": "not_found"
+          },
+          "message": {
+            "type": "string",
+            "description": "What went wrong, for a person."
+          }
+        }
+      },
+      "Bug": {
+        "type": "object",
+        "description": "Bug report with upvote/downvote IDs expanded as arrays.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "slash, seerr, telegram or api."
+          },
+          "reporter_discord_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "reporter_label": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "fixed",
+              "resolved",
+              "archived"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "resolved_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "upvotes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "downvotes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "topic": {
+            "type": "string",
+            "nullable": true,
+            "description": "What the reporter said it is about."
+          },
+          "fix_description": {
+            "type": "string",
+            "nullable": true,
+            "description": "What was fixed, or why it was closed."
+          },
+          "fixed_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "reopen_reason": {
+            "type": "string",
+            "nullable": true
+          },
+          "seerr_issue_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "diagnostics_status": {
+            "type": "string",
+            "description": "pending, done, no_logs, no_ai, failed or off."
+          },
+          "container_hint": {
+            "type": "string",
+            "nullable": true,
+            "description": "The containers whose logs were collected."
+          },
+          "has_bundle": {
+            "type": "boolean",
+            "description": "Whether diagnostic files were collected."
+          },
+          "card_url": {
+            "type": "string",
+            "nullable": true,
+            "description": "Link to the bug's card in Discord."
+          },
+          "message_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "channel_id": {
+            "type": "string",
+            "nullable": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "NotificationRequest": {
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source": {
+            "type": "string",
+            "description": "Integration name; defaults to local-ai."
+          },
+          "notification_id": {
+            "type": "string",
+            "description": "Stable caller-provided ID. Requires source and makes active sends idempotent."
+          },
+          "transient": {
+            "type": "boolean",
+            "default": false,
+            "description": "Automatically delete the DM after its configured expiry. Defaults to 24 hours."
+          },
+          "expires_in_hours": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 720,
+            "description": "Temporary DM lifetime in hours. Requires transient=true; defaults to 24 hours."
+          }
+        }
+      },
+      "IntegrationReviewRequest": {
+        "type": "object",
+        "required": [
+          "source",
+          "review_id",
+          "title",
+          "summary",
+          "details",
+          "actions"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{1,39}$"
+          },
+          "review_id": {
+            "type": "string",
+            "pattern": "^[A-Z0-9][A-Z0-9_-]{2,63}$"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "details": {
+            "type": "object",
+            "description": "JSON object with a serialized size no greater than 100 KB."
+          },
+          "actions": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 5,
+            "items": {
+              "type": "object",
+              "required": [
+                "command",
+                "description"
+              ],
+              "properties": {
+                "command": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_-]{0,23}$",
+                  "description": "Unique lowercase command; help is reserved."
+                },
+                "description": {
+                  "type": "string",
+                  "maxLength": 300
+                }
+              }
+            }
+          }
+        }
+      },
+      "IntegrationReview": {
+        "type": "object",
+        "properties": {
+          "review_id": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "details": {
+            "type": "object"
+          },
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "status": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string",
+            "nullable": true
+          },
+          "decided_by": {
+            "type": "string",
+            "nullable": true
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "decided_at": {
+            "type": "string",
+            "nullable": true
+          },
+          "result": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "IssueRequest": {
+        "type": "object",
+        "required": [
+          "source",
+          "issue_id",
+          "title",
+          "problem"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{1,39}$",
+            "description": "The reporting integration."
+          },
+          "issue_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "description": "Stable per problem. Reporting an open issue again changes nothing; reporting a fixed or closed one opens it again."
+          },
+          "kind": {
+            "type": "string",
+            "maxLength": 40,
+            "description": "A short label, such as metadata."
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "What kind of issue this is, in a few words."
+          },
+          "subject": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "What the issue is about, such as an item's name."
+          },
+          "problem": {
+            "type": "string",
+            "maxLength": 1000,
+            "description": "What is missing or wrong."
+          },
+          "facts": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "description": "Short facts shown to the administrator and the local AI."
+          },
+          "attempts": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+              "type": "object",
+              "required": [
+                "method",
+                "result"
+              ],
+              "properties": {
+                "method": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "result": {
+                  "type": "string",
+                  "maxLength": 500
+                }
+              }
+            },
+            "description": "What the integration already tried, and what came of it."
+          },
+          "evidence": {
+            "type": "object",
+            "description": "Everything the local AI may use, as JSON no larger than 100 KB."
+          },
+          "fix": {
+            "type": "object",
+            "description": "The fix the integration can apply. Without fields the issue goes straight to the administrator.",
+            "properties": {
+              "description": {
+                "type": "string",
+                "maxLength": 1000
+              },
+              "fields": {
+                "type": "array",
+                "maxItems": 12,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                    },
+                    "description": {
+                      "type": "string",
+                      "maxLength": 300
+                    },
+                    "current": {
+                      "type": "string",
+                      "maxLength": 300,
+                      "description": "What the integration shows today. Not shown to the AI; tells whether an answer changes anything."
+                    },
+                    "required": {
+                      "type": "boolean",
+                      "default": false
+                    },
+                    "from_evidence": {
+                      "type": "boolean",
+                      "default": true,
+                      "description": "The local AI's value must appear in the evidence, facts or administrator hints."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "needs_person": {
+            "type": "string",
+            "maxLength": 1000,
+            "description": "Why a person is needed, for issues without a fix the local AI could fill in."
+          },
+          "link": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "An http(s) link to the item, shown to the administrator."
+          },
+          "evidence_for_hints": {
+            "type": "boolean",
+            "default": false,
+            "description": "The integration can look up evidence for an administrator's hint (POST …/evidence) before the local AI tries again."
+          }
+        }
+      },
+      "Issue": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "issue_id": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "description": "Short code the administrator types in commands."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "waiting_evidence",
+              "waiting_ai",
+              "fix_ready",
+              "needs_person",
+              "fixed",
+              "closed"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "problem": {
+            "type": "string"
+          },
+          "solution": {
+            "type": "object",
+            "nullable": true,
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The values to apply while the status is fix_ready."
+          },
+          "proposed_by": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "local-ai",
+              "person",
+              null
+            ]
+          },
+          "history": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "at": {
+                  "type": "string"
+                },
+                "by": {
+                  "type": "string"
+                },
+                "step": {
+                  "type": "string"
+                },
+                "result": {
+                  "type": "string"
+                },
+                "values": {
+                  "type": "object"
+                },
+                "ask": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "result": {
+            "type": "string",
+            "nullable": true
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "closed_at": {
+            "type": "string",
+            "nullable": true
+          },
+          "task": {
+            "type": "integer",
+            "nullable": true,
+            "description": "The task the issue belongs to."
+          }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid request",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The key is missing or wrong, or it may not act for this source",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "ApiSecretMissing": {
+        "description": "No API key is configured on the server",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "The requested resource was not found",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "The resource state does not allow this operation",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "UpstreamFailure": {
+        "description": "Debugarr could not send or delete a Discord DM",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "The bug channel or a needed setting is not available",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    }
+  }
+}
